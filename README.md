@@ -1,6 +1,6 @@
 # TelegramSender
 
-**Version 1.3.1** — https://github.com/Fo170/TelegramSender
+**Version 1.3.4** — https://github.com/Fo170/TelegramSender
 
 Envoi bas niveau de messages Telegram pour **ESP8266 et ESP32** (header-only, fonction synchrone `sendMessage()` et polling `getUpdatesBody()`).
 
@@ -61,6 +61,34 @@ int WiFiClientSecure::setTimeout(uint32_t seconds) {
 ⚠️ **Piège générique** : `WiFiClient::setTimeout()` et `WiFiClientSecure::setTimeout()` prennent des **secondes** sur ESP32 (et sur ESP8266 pour `WiFiClient`), alors que `Stream::setTimeout()` prend des millisecondes. Toujours vérifier l'unité de la classe réellement appelée.
 
 Aucun changement d'API : seul le comportement en cas de non-réponse change.
+
+## Correctifs v1.3.4 — le handshake TLS n'était borné par rien
+
+`connect(host, 443, 3000)` ne borne que le **TCP** (`select`) et les E/S (`SO_RCVTIMEO`/`SO_SNDTIMEO`). Le **handshake mbedTLS**, lui, boucle tant que `mbedtls_ssl_handshake()` renvoie `WANT_READ`/`WANT_WRITE`, et ne s'arrête que sur `sslclient->handshake_timeout` — dont le **défaut du core 2.0.17 est 120 000 ms** :
+
+```cpp
+// ssl_client.cpp (core 2.0.17)
+while ((ret = mbedtls_ssl_handshake(&ssl_client->ssl_ctx)) != 0) {
+    if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) return handle_error(ret);
+    if ((millis() - handshake_start_time) > ssl_client->handshake_timeout) return -1;   // 120 000 ms par défaut
+    vTaskDelay(2);
+}
+```
+
+**Conséquence observée** (ESP32_TELEGRAM, 29/11/2026) : sur un lien WiFi **muet** — associé, mais plus aucun paquet — un envoi bloquait `loop()` **2 minutes**. Le superviseur anti-gel de ce firmware (seuil 120 s) ne pouvait pas distinguer « handshake lent » de « cœur applicatif gelé » : il appelait `abort()`. **34 crashs**, tous « panic », avec la signature `jalon 'core1: supervision parc'` puis `'ABORT core1 (hb=… figé)'`.
+
+**Correctif** : `setHandshakeTimeout(10)` (en **secondes**) est appliqué avant `connect()` dans `_ensureSession()`. Surchargeable par l'appelant :
+
+```cpp
+telegramCtrl.setHandshakeTimeout(5);   // 5 s au lieu de 10 s
+```
+
+- L'unité est la **seconde** : `WiFiClientSecure::setHandshakeTimeout(v)` fait `handshake_timeout = v * 1000`.
+- Aucun appel système n'est fait avant `connect()` → pas de régression du piège `setSocketOption(): fail on 0` (v1.3.1).
+- `stop_ssl_socket()` **préserve** `handshake_timeout` à travers son `memset` : une seule affectation suffit, elle survit aux reconnexions.
+- Un handshake qui échoue au bout de 10 s retourne proprement `TELEGRAM_HTTP_ERROR` ; l'appelant peut réessayer au cycle suivant.
+
+⚠️ **Corollaire de dimensionnement** : tout superviseur applicatif doit avoir un seuil **supérieur** au pire blocage possible d'une lib. Avec 10 s ici, un seuil de 120 s garde 110 s de marge.
 
 ## Plateformes
 

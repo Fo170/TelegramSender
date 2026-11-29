@@ -1,6 +1,6 @@
 // ============================================================
 // TelegramSender.h - Envoi bas niveau de messages Telegram
-// Version 1.3.3 - https://github.com/Fo170/TelegramSender
+// Version 1.3.4 - https://github.com/Fo170/TelegramSender
 // ESP8266 et ESP32. Envoi : sendMessage(), polling : getUpdatesBody().
 // Gestion évoluée (queue, retry, throttling) à faire dans une
 // librairie de plus haut niveau.
@@ -46,6 +46,20 @@
 //   Correctif : `_tls.setTimeout(3)` (= 3 s). ⚠️ La branche ESP8266 est
 //   INCHANGÉE : BearSSL hérite de Stream::setTimeout(), qui attend des
 //   MILLISECONDES — 3000 y vaut bien 3 s.
+//
+// v1.3.4 - CORRECTIF : le HANDSHAKE TLS n'était borné par rien.
+//   `connect(host, 443, 3000)` ne borne que le TCP (select) et les E/S
+//   (SO_RCVTIMEO/SNDTIMEO). Le handshake mbedTLS, lui, boucle tant que
+//   `mbedtls_ssl_handshake()` renvoie WANT_READ/WANT_WRITE et ne s'arrête que
+//   sur `sslclient->handshake_timeout` — DÉFAUT du core 2.0.17 : **120 000 ms**.
+//   Sur un lien WiFi « muet » (associé mais sans trafic) un envoi bloquait donc
+//   `loop()` pendant 2 minutes. Sur ESP32_TELEGRAM (superviseur de loop_Core_1
+//   à 120 s) cela produisait un `abort()` : 34 crashs « panic » le 29/11/2026,
+//   jalon 'core1: supervision parc' puis 'ABORT core1 (hb=… figé)'.
+//   Correctif : `setHandshakeTimeout(10)` (SECONDES) avant connect() —
+//   surchargeable par l'appelant via `setHandshakeTimeout(s)`. Valeur en
+//   secondes car `WiFiClientSecure::setHandshakeTimeout()` fait `valeur * 1000`.
+//   `stop_ssl_socket()` préserve le champ : l'affectation survit aux reconnexions.
 // ============================================================
 
 #ifndef TELEGRAM_SENDER_H
@@ -53,7 +67,7 @@
 
 
 // Version de la librairie (source UNIQUE — agrégée par liste_lib.h)
-#define __TELEGRAMSENDER_H_VERSION__ "1.3.3"
+#define __TELEGRAMSENDER_H_VERSION__ "1.3.4"
 #include <Arduino.h>
 #include <time.h>
 
@@ -168,6 +182,27 @@ public:
         _closeSession();
     }
 
+    // Délai MAXIMUM du handshake TLS, en SECONDES (v1.3.4).
+    // ⚠️ Pourquoi c'est indispensable : `connect()` ne borne QUE le TCP
+    //    (`select` sur la socket, 3e argument) et le timeout de lecture/écriture
+    //    (SO_RCVTIMEO/SNDTIMEO). Le handshake mbedTLS, lui, boucle tant que
+    //    `mbedtls_ssl_handshake()` renvoie WANT_READ/WANT_WRITE, et n'est borné
+    //    que par `sslclient->handshake_timeout` — dont le DÉFAUT du core 2.0.17
+    //    est **120 000 ms**. Sur un lien « muet » (WiFi associé, plus aucun
+    //    paquet) un envoi bloquait donc `loop()` pendant 2 minutes : sur un
+    //    firmware qui surveille son cœur applicatif, la carte était déclarée
+    //    figée puis redémarrée (34 crashs du 29/11/2026 sur ESP32_TELEGRAM,
+    //    jalon 'supervision parc' puis 'ABORT core1 (hb=… figé)').
+    //    La valeur est en SECONDES (WiFiClientSecure::setHandshakeTimeout fait
+    //    `handshake_timeout = valeur * 1000`). 10 s laisse largement le temps
+    //    d'un handshake nominal (~100-300 ms mesurés) tout en restant très
+    //    en-dessous de n'importe quel chien de garde applicatif.
+    //    ⚠️ `stop_ssl_socket()` PRÉSERVE ce champ à travers son memset : une
+    //    seule affectation suffit, elle survit aux reconnexions.
+    void setHandshakeTimeout(uint16_t secondes) {
+        handshakeTimeoutS = secondes ? secondes : 10;
+    }
+
     // Envoi bas niveau : une seule tentative synchrone.
     // Retourne TELEGRAM_OK si le serveur a répondu 200 + "ok":true.
     // Session TLS PERSISTANTE : le handshake n'a lieu qu'une fois.
@@ -246,6 +281,7 @@ private:
     // ══════════════════════════════════════════════════════════════
     WiFiClientSecure _tls;          // client TLS MEMBRE : un seul handshake
     bool _sessionReady = false;
+    uint16_t handshakeTimeoutS = 10;   // v1.3.4 : borne du handshake TLS (secondes)
 
     void _closeSession() {
         _tls.stop();
@@ -279,6 +315,13 @@ private:
         // redevient 0 ; appeler setNoDelay/setTimeout avant connect() exécutait
         // setsockopt(0, TCP_NODELAY/SO_RCVTIMEO) → "setSocketOption(): fail on 0,
         // errno: 9 (Bad file number)". On passe le timeout au connect() lui-même.
+        //
+        // ⚠️ v1.3.4 : le handshake TLS n'était borné par RIEN d'autre que le
+        // défaut du core (120 000 ms). On le borne AVANT connect() : le 3e
+        // argument de connect() ne couvre que le TCP, et `setHandshakeTimeout()`
+        // ne fait que renseigner `sslclient->handshake_timeout` (aucun appel
+        // système → pas de risque de « fail on 0 » comme ci-dessus).
+        _tls.setHandshakeTimeout(handshakeTimeoutS);
         #ifdef ESP8266
         // BearSSL : pas de bug du fd (contrairement à l'ESP32), le timeout est
         // bien appliqué avant connect (comportement v1.3.0 conservé).
