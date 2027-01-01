@@ -67,7 +67,7 @@
 
 
 // Version de la librairie (source UNIQUE — agrégée par liste_lib.h)
-#define __TELEGRAMSENDER_H_VERSION__ "1.3.4"
+#define __TELEGRAMSENDER_H_VERSION__ "1.3.5"
 #include <Arduino.h>
 #include <time.h>
 
@@ -498,7 +498,7 @@ private:
     bool enabled = true;
     bool useTestMode = false;
     bool validateCert = true;   // TLS : valider le certificat serveur (au lieu de setInsecure)
-    String parseMode = "Markdown";  // formatage Telegram : "" = texte brut, sinon Markdown/HTML/MarkdownV2
+    String parseMode = "";  // formatage Telegram : "" = texte brut (défaut SÛR), sinon Markdown/HTML/MarkdownV2
 };
 
 #endif // TELEGRAM_SENDER_H
